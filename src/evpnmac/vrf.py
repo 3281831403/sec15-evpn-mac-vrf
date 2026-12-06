@@ -10,7 +10,7 @@ STAGES = ("ingress", "route", "policy", "mobility", "verdict")
 ROUTE_TYPES = ("mac-ip", "mac-only", "imet")
 ROUTE_KEYS = {"type", "mac", "ip", "rt", "label", "esi", "seq", "age", "path"}
 MIN_VNI = 1
-MAX_VNI = 0x1000000
+MAX_VNI = 0xFFFFFF
 MAX_ROUTES = 8
 MAX_RTS = 4
 MAX_LABEL = 0xFFFFF
@@ -41,6 +41,8 @@ def _number(text, low, high, width):
     if not 1 <= len(text) <= width:
         raise ValueError(ERROR)
     if any(char not in "0123456789" for char in text):
+        raise ValueError(ERROR)
+    if len(text) > 1 and text[0] == "0":
         raise ValueError(ERROR)
     value = int(text)
     if not low <= value <= high:
@@ -100,7 +102,7 @@ def normalize_mac(value):
             raise ValueError(ERROR)
     if text == "00:00:00:00:00:00":
         raise ValueError(ERROR)
-    if int(parts[5], 16) & 1:
+    if int(parts[0], 16) & 1:
         raise ValueError(ERROR)
     return text
 
@@ -151,6 +153,8 @@ def check_ingress(raw):
     pairs = [route_target(item) for item in targets]
     if len(set(pairs)) != len(pairs):
         raise ValueError(ERROR)
+    if pairs != sorted(pairs):
+        raise ValueError(ERROR)
     if not isinstance(raw["flood"], bool):
         raise ValueError(ERROR)
     if not isinstance(raw["routes"], list):
@@ -193,7 +197,7 @@ def check_routes(state):
             ip = ""
         rt = route_target(item["rt"])
         label = _integer(item["label"])
-        if not 0 <= label <= MAX_LABEL:
+        if not 1 <= label <= MAX_LABEL:
             raise ValueError(ERROR)
         esi = _text(item["esi"], 10)
         if len(esi) != 10 or any(char not in HEX for char in esi):
@@ -201,7 +205,10 @@ def check_routes(state):
         seq = _integer(item["seq"])
         if not 0 <= seq <= MAX_SEQ:
             raise ValueError(ERROR)
-        if esi != ZERO_ESI and seq == 0:
+        if esi == ZERO_ESI:
+            if seq != 0:
+                raise ValueError(ERROR)
+        elif seq == 0:
             raise ValueError(ERROR)
         age = _integer(item["age"])
         if not 0 <= age <= MAX_AGE:
@@ -259,14 +266,17 @@ def check_mobility(state):
     if state.get("state") != "selected":
         return state
     seen = set()
-    moves = {}
+    seq_esis = {}
     for record in state["records"]:
-        key = (record["mac"],)
+        key = (record["type"], record["ip"], record["mac"])
         if key in seen:
             raise ValueError(ERROR)
         seen.add(key)
-        history = moves.setdefault(record["mac"], {})
-        history[record["seq"]] = record["esi"]
+        esi_by_seq = seq_esis.setdefault(record["mac"], {})
+        previous = esi_by_seq.get(record["seq"])
+        if previous is not None and previous != record["esi"]:
+            raise ValueError(ERROR)
+        esi_by_seq[record["seq"]] = record["esi"]
     out = dict(state)
     out["state"] = "moved"
     out["stage"] = "mobility"
@@ -280,7 +290,7 @@ def _reject(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES[: index + 2]),
+        "stages": list(STAGES[:index]),
         "vni": 0,
         "rd": "",
         "installed": 0,
@@ -309,9 +319,9 @@ def run_evpn(raw):
     except ValueError:
         return _reject("mobility", "mobility_refused")
     records = state["records"]
-    installed = sum(1 for record in records if record["age"] <= MAX_AGE)
     stale = sum(1 for record in records if record["age"] == MAX_AGE)
-    view = sorted(records, key=lambda record: (record["mac"], record["ip"], record["type"]))
+    installed = sum(1 for record in records if record["age"] < MAX_AGE)
+    view = sorted(records, key=lambda record: (record["ip"], record["mac"], record["type"]))
     return {
         "state": "published",
         "stage": "verdict",
